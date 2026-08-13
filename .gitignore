@@ -1,0 +1,14 @@
+.DS_Store
+__pycache__/
+*.py[cod]
+.pytest_cache/
+output/
+qa/
+tmp/
+*.log
+*.drawio
+*.drawio.bak
+
+# Task-specific working files should stay outside the skill repository.
+flow-ir.json
+flow-confirmation.json

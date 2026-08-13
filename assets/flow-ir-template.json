@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "revision": 1,
+  "title": "待确认流程",
+  "scope": "填写流程范围",
+  "direction": "LR",
+  "sources": [
+    {
+      "id": "SRC1",
+      "name": "来源文件名",
+      "type": "other",
+      "range": "填写页码、工作表、行或图像区域",
+      "notes": "填写提取方式或限制"
+    }
+  ],
+  "lanes": [],
+  "nodes": [
+    {
+      "id": "N1",
+      "kind": "start",
+      "label": "开始",
+      "source_refs": ["SRC1"],
+      "confidence": "high"
+    },
+    {
+      "id": "N2",
+      "kind": "end",
+      "label": "结束",
+      "source_refs": ["SRC1"],
+      "confidence": "high"
+    }
+  ],
+  "edges": [
+    {
+      "id": "E1",
+      "from": "N1",
+      "to": "N2",
+      "label": "",
+      "source_refs": ["SRC1"],
+      "confidence": "high"
+    }
+  ],
+  "assumptions": [],
+  "open_questions": []
+}

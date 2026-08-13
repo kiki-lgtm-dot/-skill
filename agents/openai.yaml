@@ -1,0 +1,4 @@
+interface:
+  display_name: "飞书流程图格式转化skill"
+  short_description: "从图像、文档、PDF和表格提炼流程，经确认后生成飞书可导入文件"
+  default_prompt: "使用 $feishu-flowchart-converter 提取我上传的材料，先和我确认流程逻辑，再生成飞书可导入的 Draw.io 文件。"
