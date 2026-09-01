@@ -16,10 +16,22 @@ from build_drawio import (
     EDGE_STYLE,
     LANE_LR_STYLE,
     LANE_TB_STYLE,
+    MAX_EDGE_WAYPOINTS,
     NODE_STYLES,
+    PRESENTATION_STYLES,
+    STRUCTURED_NODE_STYLES,
+    default_edge_anchor,
+    edge_route_points,
     edge_cell_id,
     lane_cell_id,
     node_cell_id,
+    presented_node_order,
+    presentation_groups_by_owner,
+    presentation_maps,
+    presentation_visual_value,
+    structured_edge_style,
+    validate_presentation,
+    visual_cell_id,
 )
 from flow_ir import (
     INVALID_XML_CHAR_RE,
@@ -33,7 +45,8 @@ from flow_ir import (
 
 
 MAX_DRAWIO_BYTES = 10 * 1024 * 1024
-MAX_CELLS = 1_000
+# Structured mode permits 250 nodes + 500 edges + 250 visuals + 2 base cells.
+MAX_CELLS = 1_100
 MAX_COORDINATE = 100_000.0
 MAX_XML_ELEMENTS = 4_000
 
@@ -51,7 +64,19 @@ FORBIDDEN_STYLE_TOKENS = (
     "gradientColor=",
     "shadow=1",
 )
-ALLOWED_STYLES = set(NODE_STYLES.values()) | {EDGE_STYLE, LANE_LR_STYLE, LANE_TB_STYLE}
+ALLOWED_STYLES = (
+    set(NODE_STYLES.values())
+    | set(STRUCTURED_NODE_STYLES.values())
+    | set(PRESENTATION_STYLES.values())
+    | {
+        EDGE_STYLE,
+        structured_edge_style(default_edge_anchor("LR")),
+        structured_edge_style(default_edge_anchor("TB")),
+        structured_edge_style(default_edge_anchor("LR", self_loop=True)),
+        LANE_LR_STYLE,
+        LANE_TB_STYLE,
+    }
+)
 ALLOWED_ATTRIBUTES = {
     "mxfile": {"host", "compressed", "pages"},
     "diagram": {"id", "name"},
@@ -73,7 +98,17 @@ ALLOWED_ATTRIBUTES = {
         "shadow",
     },
     "root": set(),
-    "mxCell": {"id", "value", "style", "vertex", "edge", "parent", "source", "target"},
+    "mxCell": {
+        "id",
+        "value",
+        "style",
+        "vertex",
+        "edge",
+        "parent",
+        "source",
+        "target",
+        "connectable",
+    },
     "mxGeometry": {"as", "x", "y", "width", "height", "relative"},
     "Array": {"as"},
     "mxPoint": {"x", "y"},
@@ -103,6 +138,7 @@ def _base_report(path: str | Path, raw_bytes: int = 0) -> dict[str, Any]:
         "cell_count": 0,
         "vertex_count": 0,
         "edge_count": 0,
+        "visual_count": 0,
         "errors": [],
         "warnings": [],
     }
@@ -135,6 +171,16 @@ def _safe_xml_parse(path: str | Path) -> tuple[ET.Element, bytes, str]:
         root = ET.fromstring(raw)
     except ET.ParseError as exc:
         raise ValueError(f"Invalid XML: {exc}") from exc
+    for element in root.iter():
+        for attribute, value in element.attrib.items():
+            if INVALID_XML_CHAR_RE.search(value):
+                raise ValueError(
+                    f"XML attribute {element.tag}.{attribute} contains a forbidden decoded character"
+                )
+        if element.text and INVALID_XML_CHAR_RE.search(element.text):
+            raise ValueError(f"XML element {element.tag} contains a forbidden decoded character")
+        if element.tail and INVALID_XML_CHAR_RE.search(element.tail):
+            raise ValueError(f"XML tail after {element.tag} contains a forbidden decoded character")
     return root, raw, decoded
 
 
@@ -260,10 +306,27 @@ def validate_drawio(
     *,
     ir: dict[str, Any] | None = None,
     confirmation: dict[str, Any] | None = None,
+    presentation: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     report = _base_report(drawio_path)
     errors: list[dict[str, str]] = report["errors"]
     warnings: list[dict[str, str]] = report["warnings"]
+    if presentation is not None:
+        if ir is None or confirmation is None:
+            raise ValueError("presentation validation requires both IR and confirmation")
+        validate_presentation(ir, presentation)
+        presentation_node_boxes, presentation_visuals, presentation_edge_anchors = presentation_maps(
+            presentation
+        )
+        presentation_groups = presentation_groups_by_owner(ir)
+    else:
+        presentation_node_boxes = {}
+        presentation_visuals = {}
+        presentation_edge_anchors = {}
+        presentation_groups = {}
+    ir_edge_by_cell_id = {
+        edge_cell_id(item["id"]): item for item in (ir or {}).get("edges", [])
+    }
     root, raw, _decoded = _safe_xml_parse(drawio_path)
     report["bytes"] = len(raw)
 
@@ -351,6 +414,7 @@ def validate_drawio(
     lane_ids: set[str] = set()
     node_ids: set[str] = set()
     edge_ids: set[str] = set()
+    visual_ids: set[str] = set()
     vertex_ids: set[str] = set()
 
     # Classify IDs first so endpoint and parent checks are independent of XML order.
@@ -363,11 +427,22 @@ def validate_drawio(
             vertex_ids.add(cell_id)
         elif cell_id.startswith("edge_"):
             edge_ids.add(cell_id)
+        elif cell_id.startswith("visual_"):
+            visual_ids.add(cell_id)
+            vertex_ids.add(cell_id)
         elif cell_id not in {"0", "1"}:
-            errors.append(issue("error", f"cell[{cell_id}]", "unknown_cell_prefix", "业务单元 ID 前缀必须是 lane_、node_ 或 edge_"))
+            errors.append(
+                issue(
+                    "error",
+                    f"cell[{cell_id}]",
+                    "unknown_cell_prefix",
+                    "单元 ID 前缀必须是 lane_、node_、edge_ 或 visual_",
+                )
+            )
 
     report["vertex_count"] = len(vertex_ids)
     report["edge_count"] = len(edge_ids)
+    report["visual_count"] = len(visual_ids)
 
     for cell_id, cell in cells.items():
         if cell_id in {"0", "1"}:
@@ -381,7 +456,11 @@ def validate_drawio(
                 errors.append(issue("error", f"{path}.style", "unsafe_style", f"禁止样式：{token}"))
         if "html=0;" not in style:
             errors.append(issue("error", f"{path}.style", "plain_text_required", "必须使用 html=0 纯文本标签"))
-        if style not in ALLOWED_STYLES:
+        style_is_allowlisted = style in ALLOWED_STYLES
+        if presentation is not None and cell_id in edge_ids:
+            anchor = presentation_edge_anchors.get(cell_id[len("edge_") :])
+            style_is_allowlisted = bool(anchor) and style == structured_edge_style(anchor)
+        if not style_is_allowlisted:
             errors.append(issue("error", f"{path}.style", "style_not_allowlisted", "样式不在生成器白名单中"))
         if len(cell.get("value", "")) > MAX_LABEL_CHARS:
             errors.append(issue("error", f"{path}.value", "label_too_long", "标签过长"))
@@ -403,15 +482,58 @@ def validate_drawio(
             _exact_attributes(cell, {"id", "value", "style", "vertex", "parent"}, path, errors)
             if cell.get("vertex") != "1" or cell.get("parent") not in ({"1"} | lane_ids):
                 errors.append(issue("error", path, "node_type_mismatch", "节点必须是默认层或现有泳道中的 vertex"))
-            if style not in set(NODE_STYLES.values()):
-                errors.append(issue("error", f"{path}.style", "node_style_mismatch", "节点样式不正确"))
+            if presentation is None:
+                if style not in set(NODE_STYLES.values()):
+                    errors.append(issue("error", f"{path}.style", "node_style_mismatch", "节点样式不正确"))
+            else:
+                box = presentation_node_boxes.get(cell_id[len("node_") :])
+                expected_style = STRUCTURED_NODE_STYLES.get(box["box_kind"]) if box else None
+                if style != expected_style:
+                    errors.append(
+                        issue("error", f"{path}.style", "structured_node_style_mismatch", "结构化节点样式不正确")
+                    )
+        elif cell_id in visual_ids:
+            _exact_attributes(
+                cell,
+                {"id", "value", "style", "vertex", "parent", "connectable"},
+                path,
+                errors,
+            )
+            if cell.get("vertex") != "1" or cell.get("parent") != "1" or cell.get("connectable") != "0":
+                errors.append(
+                    issue(
+                        "error",
+                        path,
+                        "visual_type_mismatch",
+                        "视觉单元必须是 parent=1、connectable=0 的 vertex",
+                    )
+                )
+            visual = presentation_visuals.get(cell_id[len("visual_") :])
+            if presentation is None or visual is None:
+                errors.append(issue("error", path, "unexpected_visual", "视觉单元缺少受校验的 presentation 定义"))
+            elif style != PRESENTATION_STYLES[visual["kind"]]:
+                errors.append(issue("error", f"{path}.style", "visual_style_mismatch", "视觉单元样式不正确"))
         elif cell_id in edge_ids:
             _exact_attributes(cell, {"id", "value", "style", "edge", "parent", "source", "target"}, path, errors)
             if cell.get("edge") != "1" or cell.get("parent") != "1":
                 errors.append(issue("error", path, "edge_type_mismatch", "连线必须是 parent=1 的 edge"))
             if cell.get("source") not in node_ids or cell.get("target") not in node_ids:
                 errors.append(issue("error", path, "edge_endpoint_type", "连线端点必须引用业务节点"))
-            if style != EDGE_STYLE:
+            if presentation is None:
+                ir_edge = ir_edge_by_cell_id.get(cell_id)
+                if ir is not None and ir_edge is not None:
+                    expected_edge_style = structured_edge_style(
+                        default_edge_anchor(
+                            ir["direction"],
+                            self_loop=ir_edge["from"] == ir_edge["to"],
+                        )
+                    )
+                else:
+                    expected_edge_style = style if style in ALLOWED_STYLES else None
+            else:
+                anchor = presentation_edge_anchors.get(cell_id[len("edge_") :])
+                expected_edge_style = structured_edge_style(anchor) if anchor else None
+            if style != expected_edge_style:
                 errors.append(issue("error", f"{path}.style", "edge_style_mismatch", "连线样式不正确"))
 
         if geometry is None:
@@ -428,29 +550,72 @@ def validate_drawio(
             _exact_attributes(geometry, {"as", "relative"}, geometry_path, errors)
             if geometry.attrib != {"as": "geometry", "relative": "1"}:
                 errors.append(issue("error", geometry_path, "edge_geometry_mismatch", "edge geometry 必须仅含 as=geometry 与 relative=1"))
-            source = cell.get("source")
-            target = cell.get("target")
             geometry_children = list(geometry)
-            if source == target:
-                arrays = [child for child in geometry_children if child.tag == "Array"]
-                if len(geometry_children) != 1 or len(arrays) != 1:
-                    errors.append(issue("error", geometry_path, "self_loop_points", "自环必须且只能包含一个 points Array"))
-                else:
-                    array = arrays[0]
-                    if array.attrib != {"as": "points"}:
-                        errors.append(issue("error", f"{geometry_path}.Array", "points_array_mismatch", "Array 必须仅含 as=points"))
-                    points = list(array)
-                    if len(points) != 1 or points[0].tag != "mxPoint":
-                        errors.append(issue("error", f"{geometry_path}.Array", "point_count", "自环必须且只能有一个 mxPoint"))
-                    else:
-                        point = points[0]
-                        _exact_attributes(point, {"x", "y"}, f"{geometry_path}.mxPoint", errors)
-                        if list(point):
-                            errors.append(issue("error", f"{geometry_path}.mxPoint", "unexpected_point_child", "mxPoint 不得包含子元素"))
-                        _finite_number(point.get("x"), f"{geometry_path}.mxPoint.x", errors, nonnegative=True)
-                        _finite_number(point.get("y"), f"{geometry_path}.mxPoint.y", errors, nonnegative=True)
-            elif geometry_children:
-                errors.append(issue("error", geometry_path, "unexpected_edge_points", "非自环连线不得包含控制点"))
+            arrays = [child for child in geometry_children if child.tag == "Array"]
+            if len(geometry_children) != 1 or len(arrays) != 1:
+                errors.append(
+                    issue(
+                        "error",
+                        geometry_path,
+                        "fixed_route_required",
+                        "每条连线必须且只能包含一个固定 points Array",
+                    )
+                )
+            else:
+                array = arrays[0]
+                if array.attrib != {"as": "points"}:
+                    errors.append(
+                        issue(
+                            "error",
+                            f"{geometry_path}.Array",
+                            "points_array_mismatch",
+                            "Array 必须仅含 as=points",
+                        )
+                    )
+                points = list(array)
+                if not 2 <= len(points) <= MAX_EDGE_WAYPOINTS or any(
+                    point.tag != "mxPoint" for point in points
+                ):
+                    errors.append(
+                        issue(
+                            "error",
+                            f"{geometry_path}.Array",
+                            "point_count",
+                            f"固定连线必须包含 2-{MAX_EDGE_WAYPOINTS} 个 mxPoint",
+                        )
+                    )
+                numeric_points: list[tuple[float, float]] = []
+                for index, point in enumerate(points):
+                    point_path = f"{geometry_path}.mxPoint[{index}]"
+                    _exact_attributes(point, {"x", "y"}, point_path, errors)
+                    if list(point):
+                        errors.append(
+                            issue(
+                                "error",
+                                point_path,
+                                "unexpected_point_child",
+                                "mxPoint 不得包含子元素",
+                            )
+                        )
+                    _finite_number(point.get("x"), f"{point_path}.x", errors, nonnegative=True)
+                    _finite_number(point.get("y"), f"{point_path}.y", errors, nonnegative=True)
+                    try:
+                        numeric_points.append((float(point.get("x", "nan")), float(point.get("y", "nan"))))
+                    except ValueError:
+                        pass
+                if len(numeric_points) == len(points) and any(
+                    abs(left[0] - right[0]) > 1e-6
+                    and abs(left[1] - right[1]) > 1e-6
+                    for left, right in zip(numeric_points, numeric_points[1:])
+                ):
+                    errors.append(
+                        issue(
+                            "error",
+                            geometry_path,
+                            "non_orthogonal_route",
+                            "固定连线折点必须形成水平或垂直线段",
+                        )
+                    )
 
     # Parent references must resolve to the exact expected category.
     for node_id in node_ids:
@@ -472,12 +637,45 @@ def validate_drawio(
         expected_lane_ids = {lane_cell_id(item["id"]) for item in ir.get("lanes", [])}
         expected_node_ids = {node_cell_id(item["id"]) for item in ir.get("nodes", [])}
         expected_edge_ids = {edge_cell_id(item["id"]) for item in ir.get("edges", [])}
-        expected_content = expected_lane_ids | expected_node_ids | expected_edge_ids
+        expected_visual_ids = (
+            {visual_cell_id(item["id"]) for item in presentation.get("visuals", [])}
+            if presentation is not None
+            else set()
+        )
+        expected_content = expected_lane_ids | expected_node_ids | expected_edge_ids | expected_visual_ids
         content_ids = set(cells) - {"0", "1"}
         for cell_id in sorted(expected_content - content_ids):
             errors.append(issue("error", f"cell[{cell_id}]", "missing_ir_cell", "缺少 IR 对应单元"))
         for cell_id in sorted(content_ids - expected_content):
             errors.append(issue("error", f"cell[{cell_id}]", "extra_business_cell", "存在 IR 中没有的业务单元"))
+
+        if presentation is None:
+            expected_cell_order = (
+                ["0", "1"]
+                + [lane_cell_id(item["id"]) for item in ir.get("lanes", [])]
+                + [node_cell_id(item["id"]) for item in ir.get("nodes", [])]
+                + [edge_cell_id(item["id"]) for item in ir.get("edges", [])]
+            )
+        else:
+            expected_cell_order = (
+                ["0", "1"]
+                + [
+                    node_cell_id(item["id"])
+                    for item in presented_node_order(ir, presentation_node_boxes)
+                ]
+                + [visual_cell_id(item["id"]) for item in presentation.get("visuals", [])]
+                + [edge_cell_id(item["id"]) for item in ir.get("edges", [])]
+            )
+        actual_cell_order = [cell.get("id") for cell in cell_elements]
+        if actual_cell_order != expected_cell_order:
+            errors.append(
+                issue(
+                    "error",
+                    "root.mxCell",
+                    "cell_order_mismatch",
+                    "单元层级顺序与生成器规范不一致，背景可能遮挡文字或连线",
+                )
+            )
 
         expected_diagram_id = f"flow-{semantic_sha256(ir)[:12]}"
         if diagram.get("id") != expected_diagram_id or diagram.get("name") != ir.get("title", "")[:200]:
@@ -504,26 +702,66 @@ def validate_drawio(
             cell = cells.get(cell_id)
             if cell is None:
                 continue
-            expected_parent = lane_cell_id(node["lane"]) if ir.get("lanes") else "1"
+            if presentation is None:
+                expected_parent = lane_cell_id(node["lane"]) if ir.get("lanes") else "1"
+                expected_value = node["label"]
+                expected_style = NODE_STYLES[node["kind"]]
+            else:
+                box = presentation_node_boxes[node["id"]]
+                expected_parent = "1"
+                expected_value = ""
+                expected_style = STRUCTURED_NODE_STYLES[box["box_kind"]]
             expected = {
                 "id": cell_id,
-                "value": node["label"],
-                "style": NODE_STYLES[node["kind"]],
+                "value": expected_value,
+                "style": expected_style,
                 "vertex": "1",
                 "parent": expected_parent,
             }
             if cell.attrib != expected:
                 errors.append(issue("error", f"cell[{cell_id}]", "node_mismatch", "节点类型、标签或泳道与 IR 不一致"))
 
+        if presentation is None:
+            route_boxes: dict[str, dict[str, Any]] = {}
+            for node in ir.get("nodes", []):
+                box = boxes.get(node_cell_id(node["id"]))
+                if box is not None:
+                    route_boxes[node["id"]] = {
+                        "x": box[0],
+                        "y": box[1],
+                        "width": box[2],
+                        "height": box[3],
+                    }
+            route_obstacle_ids = set(route_boxes)
+        else:
+            route_boxes = presentation_node_boxes
+            route_obstacle_ids = {
+                node_id
+                for node_id, box in route_boxes.items()
+                if box["box_kind"] != "context_frame"
+            }
+        try:
+            route_page_width = float(model.get("pageWidth", "nan"))
+            route_page_height = float(model.get("pageHeight", "nan"))
+        except ValueError:
+            route_page_width = route_page_height = float("nan")
+
         for edge in ir.get("edges", []):
             cell_id = edge_cell_id(edge["id"])
             cell = cells.get(cell_id)
             if cell is None:
                 continue
+            anchor = (
+                default_edge_anchor(
+                    ir["direction"], self_loop=edge["from"] == edge["to"]
+                )
+                if presentation is None
+                else presentation_edge_anchors[edge["id"]]
+            )
             expected = {
                 "id": cell_id,
                 "value": edge["label"],
-                "style": EDGE_STYLE,
+                "style": structured_edge_style(anchor),
                 "edge": "1",
                 "parent": "1",
                 "source": node_cell_id(edge["from"]),
@@ -531,10 +769,137 @@ def validate_drawio(
             }
             if cell.attrib != expected:
                 errors.append(issue("error", f"cell[{cell_id}]", "edge_mismatch", "连线类型、标签或端点与 IR 不一致"))
+            if (
+                edge["from"] in route_boxes
+                and edge["to"] in route_boxes
+                and math.isfinite(route_page_width)
+                and math.isfinite(route_page_height)
+            ):
+                try:
+                    expected_points = edge_route_points(
+                        edge,
+                        route_boxes,
+                        anchor,
+                        page_width=route_page_width,
+                        page_height=route_page_height,
+                        obstacle_ids=route_obstacle_ids,
+                    )
+                except ValueError as exc:
+                    errors.append(
+                        issue(
+                            "error",
+                            f"cell[{cell_id}].geometry",
+                            "edge_route_invalid",
+                            str(exc),
+                        )
+                    )
+                else:
+                    actual_points = cell.findall("./mxGeometry/Array[@as='points']/mxPoint")
+                    try:
+                        actual_values = [
+                            (float(item.get("x", "nan")), float(item.get("y", "nan")))
+                            for item in actual_points
+                        ]
+                    except ValueError:
+                        actual_values = []
+                    if len(actual_values) != len(expected_points) or any(
+                        abs(actual[0] - expected_point[0]) > 1e-6
+                        or abs(actual[1] - expected_point[1]) > 1e-6
+                        for actual, expected_point in zip(actual_values, expected_points)
+                    ):
+                        errors.append(
+                            issue(
+                                "error",
+                                f"cell[{cell_id}].geometry",
+                                "edge_route_mismatch",
+                                "连线锚点或折点与生成器的固定路径不一致",
+                            )
+                        )
 
-        warnings.extend(
-            _overlap_warnings([node_cell_id(item["id"]) for item in ir.get("nodes", [])], boxes)
-        )
+        if presentation is not None:
+            page = presentation["page"]
+            if model.get("pageWidth") != str(page["width"]) or model.get("pageHeight") != str(page["height"]):
+                errors.append(
+                    issue(
+                        "error",
+                        "mxGraphModel",
+                        "presentation_page_mismatch",
+                        "页面尺寸与 presentation 不一致",
+                    )
+                )
+
+            for visual in presentation["visuals"]:
+                cell_id = visual_cell_id(visual["id"])
+                cell = cells.get(cell_id)
+                if cell is None:
+                    continue
+                expected = {
+                    "id": cell_id,
+                    "value": presentation_visual_value(presentation_groups, visual),
+                    "style": PRESENTATION_STYLES[visual["kind"]],
+                    "vertex": "1",
+                    "parent": "1",
+                    "connectable": "0",
+                }
+                if cell.attrib != expected:
+                    errors.append(
+                        issue(
+                            "error",
+                            f"cell[{cell_id}]",
+                            "visual_mismatch",
+                            "视觉单元的文案、样式或类型与 presentation 不一致",
+                        )
+                    )
+                geometries = cell.findall("mxGeometry")
+                if len(geometries) == 1:
+                    geometry = geometries[0]
+                    expected_geometry = {
+                        "as": "geometry",
+                        "x": str(visual["x"]),
+                        "y": str(visual["y"]),
+                        "width": str(visual["width"]),
+                        "height": str(visual["height"]),
+                    }
+                    if geometry.attrib != expected_geometry:
+                        errors.append(
+                            issue(
+                                "error",
+                                f"cell[{cell_id}].geometry",
+                                "visual_geometry_mismatch",
+                                "视觉单元坐标与 presentation 不一致",
+                            )
+                        )
+
+            for node_box in presentation["node_boxes"]:
+                cell_id = node_cell_id(node_box["node_id"])
+                cell = cells.get(cell_id)
+                if cell is None:
+                    continue
+                geometries = cell.findall("mxGeometry")
+                if len(geometries) == 1:
+                    expected_geometry = {
+                        "as": "geometry",
+                        "x": str(node_box["x"]),
+                        "y": str(node_box["y"]),
+                        "width": str(node_box["width"]),
+                        "height": str(node_box["height"]),
+                    }
+                    if geometries[0].attrib != expected_geometry:
+                        errors.append(
+                            issue(
+                                "error",
+                                f"cell[{cell_id}].geometry",
+                                "node_box_geometry_mismatch",
+                                "业务节点容器坐标与 presentation 不一致",
+                            )
+                        )
+
+        if presentation is None:
+            warnings.extend(
+                _overlap_warnings(
+                    [node_cell_id(item["id"]) for item in ir.get("nodes", [])], boxes
+                )
+            )
 
     report["valid"] = not errors
     return report
@@ -545,16 +910,29 @@ def main() -> int:
     parser.add_argument("drawio", help="Path to .drawio file")
     parser.add_argument("--ir", help="Path to flow IR JSON for equivalence validation")
     parser.add_argument("--confirmation", help="Path to confirmation JSON")
+    parser.add_argument(
+        "--presentation",
+        help="Optional layout-only presentation JSON used by the structured generator",
+    )
     parser.add_argument("--json", action="store_true", help="Print a machine-readable report")
     args = parser.parse_args()
 
     if bool(args.ir) != bool(args.confirmation):
         print("ERROR: --ir and --confirmation must be supplied together", file=sys.stderr)
         return 2
+    if args.presentation and not args.ir:
+        print("ERROR: --presentation requires --ir and --confirmation", file=sys.stderr)
+        return 2
     try:
         ir = load_json(args.ir) if args.ir else None
         confirmation = load_json(args.confirmation) if args.confirmation else None
-        report = validate_drawio(args.drawio, ir=ir, confirmation=confirmation)
+        presentation = load_json(args.presentation) if args.presentation else None
+        report = validate_drawio(
+            args.drawio,
+            ir=ir,
+            confirmation=confirmation,
+            presentation=presentation,
+        )
     except (OSError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
@@ -568,7 +946,8 @@ def main() -> int:
         print(
             f"{status}: {report['file']}, {report['cell_count']} cells, "
             f"{report['vertex_count']} vertices, {report['edge_count']} edges, "
-            f"{len(report['errors'])} errors, {len(report['warnings'])} warnings"
+            f"{report['visual_count']} visuals, {len(report['errors'])} errors, "
+            f"{len(report['warnings'])} warnings"
         )
     return 0 if report["valid"] else 1
 

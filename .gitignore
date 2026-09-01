@@ -12,3 +12,5 @@ tmp/
 # Task-specific working files should stay outside the skill repository.
 flow-ir.json
 flow-confirmation.json
+presentation.json
+*-preview.png

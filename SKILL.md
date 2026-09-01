@@ -40,7 +40,7 @@ description: Extract process logic from uploaded images, DOCX documents, PDFs, X
 
 - `revision`、`title`、`scope`、`sources`、`direction`
 - `lanes`：稳定 ID 与名称
-- `nodes`：稳定 ID、类型、文案、泳道、来源引用、置信度
+- `nodes`：稳定 ID、类型、文案、泳道、来源引用、置信度；需要结构化卡片/胶囊时还要填写 `content_groups`
 - `edges`：稳定 ID、起点、终点、条件/标签、来源引用、置信度
 - `assumptions` 与结构化 `open_questions`
 
@@ -97,9 +97,29 @@ python3 "$SKILL_DIR/scripts/validate_drawio.py" /absolute/path/to/流程图.draw
   --confirmation /absolute/path/to/flow-confirmation.json
 ```
 
-生成器只输出 UTF-8、未压缩、单页、纯文本标签的标准 Draw.io XML，并使用基础内置形状与正交连线。它必须保持已确认的节点、条件、端点和泳道不变。
+若来源是分层架构图、能力地图或卡片式说明图，且把整段文案放进单个节点会导致飞书导入后文字堆叠，则在确认前为相关节点建立 `content_groups`，把 heading、pill、card、note 的顺序及标题/副标题配对放进语义哈希，并在草案中展示。用户确认后再读取 [presentation-layout.md](references/presentation-layout.md)，建立只引用这些已确认分组的 layout-only `presentation.json`，并在生成和验证命令中同时传入：
 
-只有验证器退出码为 0 才交付 `.drawio`。报告文件名、确认版本、节点/连线数量和验证结果；若本机没有 Draw.io CLI 或没有在飞书新版画板实际导入，只声明完成结构与语义等价性验证，不要声称已经飞书实测。
+```bash
+python3 "$SKILL_DIR/scripts/build_drawio.py" \
+  --ir /absolute/path/to/flow-ir.json \
+  --confirmation /absolute/path/to/flow-confirmation.json \
+  --presentation /absolute/path/to/presentation.json \
+  --confirmed \
+  --output /absolute/path/to/结构化流程图.drawio
+
+python3 "$SKILL_DIR/scripts/validate_drawio.py" /absolute/path/to/结构化流程图.drawio \
+  --ir /absolute/path/to/flow-ir.json \
+  --confirmation /absolute/path/to/flow-confirmation.json \
+  --presentation /absolute/path/to/presentation.json
+```
+
+`presentation.json` 只控制已确认 `content_groups` 的坐标与样式，不含自由文案，也不进入语义哈希。它必须绑定当前 `semantic_sha256`；每个分组字段必须按确认顺序恰好渲染一次，卡片标题与副标题必须引用同一已确认 card。任何分组、配对、业务文案、节点或连线变化仍须发布新 revision 并重新确认。
+
+生成器只输出 UTF-8、未压缩、单页、纯文本标签的标准 Draw.io XML，并使用基础内置形状。每条连线必须使用固定路由：明确的入口/出口锚点、`noEdgeStyle=1`，以及 `mxGeometry > Array as=points` 中至少两个绝对正交折点；不得把最终路径交给 `orthogonalEdgeStyle` 等自动路由器。它必须保持已确认的节点、条件、端点和泳道不变。
+
+结构化布局中，普通相邻连线可由生成器根据节点容器确定性派生折点；跨行、回边、绕行或多分支连线应在 `presentation.edge_anchors[].waypoints` 中显式给出。折点只能改变几何，不得改变 IR 端点。生成和验证必须使用同一份 presentation，验证器会逐点比对固定路径并拒绝缺失、重算、斜线、越界或穿过无关节点的连线。
+
+只有验证器退出码为 0 才交付 `.drawio`。报告文件名、确认版本、节点/连线数量和验证结果；若本机有 Draw.io CLI，至少导出一次 PNG 检查固定折线、箭头方向、穿节点和交叉情况。若没有在飞书新版画板实际导入，只声明完成结构、固定路由与语义等价性验证，不要声称已经飞书实测。
 
 ## 异常处理
 

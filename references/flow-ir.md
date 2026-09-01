@@ -64,6 +64,25 @@
 
 `kind` 限于 `start | process | decision | merge | end | subprocess | document | data`。`confidence` 限于 `high | medium | low`。不要把 `decision` 同时当作汇合；语义上的汇合使用 `merge`。
 
+需要把一个复合节点渲染为独立标题、胶囊、卡片或备注时，可增加 `content_groups`：
+
+```json
+{
+  "id": "N_ARCH",
+  "kind": "subprocess",
+  "label": "运行治理（横切六层）\n质量门禁｜EVAL · REWORK\n版本发布｜PROMPT · MODEL · FLOW",
+  "content_groups": [
+    {"id":"heading","kind":"heading","title":"运行治理","subtitle":"横切六层"},
+    {"id":"quality","kind":"card","title":"质量门禁","subtitle":"EVAL · REWORK"},
+    {"id":"release","kind":"card","title":"版本发布","subtitle":"PROMPT · MODEL · FLOW"}
+  ],
+  "source_refs": ["SRC1:region=right"],
+  "confidence": "high"
+}
+```
+
+`content_groups` 可选；一旦存在，第一项必须是唯一的 `heading`，其后只允许有序的 `pill | card | note`。每组 ID 在节点内唯一。`heading/card` 使用 `title` 和可选 `subtitle`，`pill/note` 使用 `text`。所有字段必须按顺序无损覆盖 `label` 的可见文本；分组顺序、卡片标题—副标题配对及字段文案都进入语义哈希。结构化展示只能引用这些字段，不能重新配对或补写文字。
+
 ### edges
 
 ```json
@@ -103,7 +122,7 @@
 
 ## 语义哈希与确认
 
-`flow_ir.py` 对下列确认语义做规范化 SHA-256：`title`、`scope`、泳道 ID/名称、节点 ID/类型/文案/泳道、连线 ID/端点/标签，以及影响逻辑的假设。数组按稳定 ID 排序。
+`flow_ir.py` 对下列确认语义做规范化 SHA-256：`title`、`scope`、泳道 ID/名称、节点 ID/类型/文案/泳道、可选 `content_groups` 的顺序/类型/配对/文案、连线 ID/端点/标签，以及影响逻辑的假设。节点、连线等集合按稳定 ID 排序；单个节点内的 `content_groups` 保留确认顺序。
 
 来源引用、置信度、时间戳、方向、坐标和样式不进入哈希；`revision` 单独严格匹配。这样纯视觉变化可沿用确认，而任何业务逻辑变化都会使旧确认失效。
 

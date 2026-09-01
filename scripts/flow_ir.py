@@ -58,7 +58,15 @@ TOP_KEYS = {
 }
 SOURCE_KEYS = {"id", "name", "type", "range", "notes"}
 LANE_KEYS = {"id", "label"}
-NODE_KEYS = {"id", "kind", "label", "lane", "source_refs", "confidence"}
+NODE_KEYS = {
+    "id",
+    "kind",
+    "label",
+    "lane",
+    "content_groups",
+    "source_refs",
+    "confidence",
+}
 EDGE_KEYS = {"id", "from", "to", "label", "source_refs", "confidence"}
 ASSUMPTION_KEYS = {"id", "text", "affects_logic", "source_refs"}
 QUESTION_KEYS = {"id", "question", "blocking", "affected_ids", "source_refs"}
@@ -69,6 +77,7 @@ CONFIRMATION_KEYS = {
     "confirmed_at",
     "confirmation_text",
 }
+CONTENT_GROUP_KINDS = {"heading", "pill", "card", "note"}
 
 
 def issue(level: str, path: str, code: str, message: str) -> dict[str, str]:
@@ -196,6 +205,39 @@ def _source_ref_valid(ref: str, source_ids: set[str]) -> bool:
     return any(ref == source_id or ref.startswith(f"{source_id}:") for source_id in source_ids)
 
 
+def label_tokens(label: str) -> list[str]:
+    """Split a composite node label into the ordered text fields shown to the user."""
+
+    lines = label.splitlines() or [""]
+    first = lines[0]
+    groups: list[list[str]] = []
+    if "（" in first and first.endswith("）"):
+        heading, detail = first.split("（", 1)
+        groups.append([heading, detail[:-1]])
+    elif " L" in first and " · " in first:
+        split_at = first.find(" L")
+        groups.append([first[:split_at], first[split_at + 1 :]])
+    else:
+        groups.append([first])
+    groups.extend(line.split("｜") for line in lines[1:])
+    return [token.strip() for group in groups for token in group if token.strip()]
+
+
+def content_group_texts(group: dict[str, Any]) -> list[str]:
+    """Return a content group's visible fields in their confirmed reading order."""
+
+    kind = group.get("kind")
+    if kind in {"heading", "card"}:
+        values = [group.get("title")]
+        if group.get("subtitle") is not None:
+            values.append(group.get("subtitle"))
+        return [value for value in values if isinstance(value, str)]
+    if kind in {"pill", "note"}:
+        value = group.get("text")
+        return [value] if isinstance(value, str) else []
+    return []
+
+
 def validate_ir(
     data: dict[str, Any], *, confirm_ready: bool = False
 ) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
@@ -279,6 +321,78 @@ def validate_ir(
         if node.get("kind") not in NODE_KINDS:
             errors.append(issue("error", f"{path}.kind", "invalid_enum", "不支持的节点类型"))
         _string(node.get("label"), f"{path}.label", errors, max_chars=MAX_LABEL_CHARS)
+        if "content_groups" in node:
+            groups = _object_list(
+                node.get("content_groups"),
+                f"{path}.content_groups",
+                errors,
+                maximum=MAX_AUX_ITEMS,
+                minimum=1,
+            )
+            _duplicate_ids(groups, f"{path}.content_groups", errors)
+            visible_texts: list[str] = []
+            heading_count = 0
+            for group_index, group in enumerate(groups):
+                group_path = f"{path}.content_groups[{group_index}]"
+                kind = group.get("kind")
+                if kind in {"heading", "card"}:
+                    allowed = {"id", "kind", "title", "subtitle"}
+                    required = {"id", "kind", "title"}
+                elif kind in {"pill", "note"}:
+                    allowed = {"id", "kind", "text"}
+                    required = allowed
+                else:
+                    allowed = {"id", "kind"}
+                    required = allowed
+                _check_unknown(group, allowed, group_path, errors)
+                for key in sorted(required - set(group)):
+                    errors.append(
+                        issue("error", f"{group_path}.{key}", "missing_field", "缺少必填字段")
+                    )
+                _identifier(group.get("id"), f"{group_path}.id", errors)
+                if kind not in CONTENT_GROUP_KINDS:
+                    errors.append(
+                        issue(
+                            "error",
+                            f"{group_path}.kind",
+                            "invalid_enum",
+                            "只允许 heading、pill、card 或 note",
+                        )
+                    )
+                if kind == "heading":
+                    heading_count += 1
+                if kind in {"heading", "card"}:
+                    _string(group.get("title"), f"{group_path}.title", errors, max_chars=MAX_LABEL_CHARS)
+                    if "subtitle" in group:
+                        _string(
+                            group.get("subtitle"),
+                            f"{group_path}.subtitle",
+                            errors,
+                            max_chars=MAX_LABEL_CHARS,
+                        )
+                elif kind in {"pill", "note"}:
+                    _string(group.get("text"), f"{group_path}.text", errors, max_chars=MAX_LABEL_CHARS)
+                visible_texts.extend(content_group_texts(group))
+
+            if heading_count != 1 or not groups or groups[0].get("kind") != "heading":
+                errors.append(
+                    issue(
+                        "error",
+                        f"{path}.content_groups",
+                        "invalid_content_heading",
+                        "必须且只能有一个 heading，并且它必须是第一组",
+                    )
+                )
+            label = node.get("label")
+            if isinstance(label, str) and visible_texts != label_tokens(label):
+                errors.append(
+                    issue(
+                        "error",
+                        f"{path}.content_groups",
+                        "content_label_mismatch",
+                        "结构化分组必须按顺序无损覆盖节点 label 的全部文本片段",
+                    )
+                )
         if node.get("confidence") not in CONFIDENCE_VALUES:
             errors.append(issue("error", f"{path}.confidence", "invalid_enum", "只允许 high、medium 或 low"))
         refs = _string_list(node.get("source_refs"), f"{path}.source_refs", errors)
@@ -518,6 +632,15 @@ def semantic_projection(data: dict[str, Any]) -> dict[str, Any]:
         projected = {"id": item["id"], "kind": item["kind"], "label": item["label"]}
         if item.get("lane"):
             projected["lane"] = item["lane"]
+        if "content_groups" in item:
+            projected["content_groups"] = [
+                {
+                    key: group[key]
+                    for key in ("id", "kind", "title", "subtitle", "text")
+                    if key in group
+                }
+                for group in item["content_groups"]
+            ]
         nodes.append(projected)
     edges = [
         {
